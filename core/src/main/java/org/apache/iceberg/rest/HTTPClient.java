@@ -38,6 +38,7 @@ import org.apache.hc.client5.http.impl.auth.BasicCredentialsProvider;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.hc.client5.http.protocol.HttpClientContext;
@@ -55,6 +56,7 @@ import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.hc.core5.http.io.entity.StringEntity;
 import org.apache.hc.core5.http.protocol.HttpContext;
 import org.apache.hc.core5.io.CloseMode;
+import org.apache.hc.core5.pool.PoolStats;
 import org.apache.hc.core5.reactor.ssl.SSLBufferMode;
 import org.apache.iceberg.IcebergBuild;
 import org.apache.iceberg.common.DynConstructors;
@@ -98,8 +100,12 @@ public class HTTPClient extends BaseHTTPClient {
 
   static final String REST_TLS_CONFIGURER = "rest.client.tls.configurer-impl";
 
+  // ponytail: opt-in. When set, the shared reaper sweeps this pool every 30s.
+  static final String REST_CONNECTION_MAX_IDLE_TIME_MS = "rest.client.connection-max-idle-time-ms";
+
   private final URI baseUri;
   private final CloseableHttpClient httpClient;
+  private final HttpClientConnectionManager connectionManager;
   private final Map<String, String> baseHeaders;
   private final ObjectMapper mapper;
   private final AuthSession authSession;
@@ -119,6 +125,7 @@ public class HTTPClient extends BaseHTTPClient {
     this.baseHeaders = baseHeaders;
     this.mapper = objectMapper;
     this.authSession = session;
+    this.connectionManager = connectionManager;
 
     HttpClientBuilder clientBuilder = HttpClients.custom();
 
@@ -152,6 +159,7 @@ public class HTTPClient extends BaseHTTPClient {
   private HTTPClient(HTTPClient parent, AuthSession authSession) {
     this.baseUri = parent.baseUri;
     this.httpClient = parent.httpClient;
+    this.connectionManager = parent.connectionManager;
     this.mapper = parent.mapper;
     this.baseHeaders = parent.baseHeaders;
     this.authSession = authSession;
@@ -394,6 +402,11 @@ public class HTTPClient extends BaseHTTPClient {
     }
   }
 
+  @VisibleForTesting
+  PoolStats poolStats() {
+    return ((PoolingHttpClientConnectionManager) connectionManager).getTotalStats();
+  }
+
   static HttpClientConnectionManager configureConnectionManager(Map<String, String> properties) {
     PoolingHttpClientConnectionManagerBuilder connectionManagerBuilder =
         PoolingHttpClientConnectionManagerBuilder.create();
@@ -432,7 +445,15 @@ public class HTTPClient extends BaseHTTPClient {
               customVerifier));
     }
 
-    return connectionManagerBuilder.build();
+    PoolingHttpClientConnectionManager connectionManager = connectionManagerBuilder.build();
+
+    Long idleMillis =
+        PropertyUtil.propertyAsNullableLong(properties, REST_CONNECTION_MAX_IDLE_TIME_MS);
+    if (idleMillis != null) {
+      RESTConnectionReaper.register(connectionManager, idleMillis);
+    }
+
+    return connectionManager;
   }
 
   private static TLSConfigurer loadTlsConfigurer(Map<String, String> properties) {
